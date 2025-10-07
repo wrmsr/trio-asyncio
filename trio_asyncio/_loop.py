@@ -119,7 +119,13 @@ def _in_trio_context_other_than_sync_loop():
         return False
 
 
-class _TrioPolicy(asyncio.events.BaseDefaultEventLoopPolicy):
+if sys.version_info >= (3, 14):
+    from asyncio.events import _BaseDefaultEventLoopPolicy as BaseDefaultEventLoopPolicy
+else:
+    from asyncio.events import BaseDefaultEventLoopPolicy
+
+
+class _TrioPolicy(BaseDefaultEventLoopPolicy):
     @staticmethod
     def _loop_factory():
         raise RuntimeError("Event loop creations shouldn't get here")
@@ -316,34 +322,40 @@ asyncio.current_task = _new_current_task
 
 #####
 
+import warnings
 
-class TrioPolicy(_TrioPolicy, asyncio.DefaultEventLoopPolicy):
+warnings.simplefilter("default", DeprecationWarning)
+from asyncio import DefaultEventLoopPolicy
+
+
+class TrioPolicy(_TrioPolicy, DefaultEventLoopPolicy):
     """This is the loop policy that's active whenever we're in a Trio context."""
 
-    def _init_watcher(self):
-        with asyncio.events._lock:
-            if self._watcher is None:  # pragma: no branch
-                self._watcher = TrioChildWatcher()
-                if isinstance(threading.current_thread(), threading._MainThread):
-                    self._watcher.attach_loop(current_loop.get())
+    if sys.version_info < (3, 14):
+        def _init_watcher(self):
+            with asyncio.events._lock:
+                if self._watcher is None:  # pragma: no branch
+                    self._watcher = TrioChildWatcher()
+                    if isinstance(threading.current_thread(), threading._MainThread):
+                        self._watcher.attach_loop(current_loop.get())
 
-        if self._watcher is not None and isinstance(
-            threading.current_thread(), threading._MainThread
-        ):
-            self._watcher.attach_loop(current_loop.get())
+            if self._watcher is not None and isinstance(
+                threading.current_thread(), threading._MainThread
+            ):
+                self._watcher.attach_loop(current_loop.get())
 
-    def set_child_watcher(self, watcher):
-        if watcher is not None:
-            if not isinstance(watcher, TrioChildWatcher):
-                # raise RuntimeError("You must use a TrioChildWatcher here. "
-                #                    "Sorry.")
-                # warnings.warn("You must use a TrioChildWatcher.")
-                #
-                loop = watcher._loop  # ugh.
-                watcher.close()
-                watcher = TrioChildWatcher()
-                watcher.attach_loop(loop)
-        super().set_child_watcher(watcher)
+        def set_child_watcher(self, watcher):
+            if watcher is not None:
+                if not isinstance(watcher, TrioChildWatcher):
+                    # raise RuntimeError("You must use a TrioChildWatcher here. "
+                    #                    "Sorry.")
+                    # warnings.warn("You must use a TrioChildWatcher.")
+                    #
+                    loop = watcher._loop  # ugh.
+                    watcher.close()
+                    watcher = TrioChildWatcher()
+                    watcher.attach_loop(loop)
+            super().set_child_watcher(watcher)
 
 
 _original_policy = _orig_policy_get()
@@ -355,56 +367,56 @@ current_policy = ContextVar("trio_aio_policy", default=_trio_policy)
 
 current_loop = ContextVar("trio_aio_loop", default=None)
 
+if sys.version_info < (3, 14):
+    class TrioChildWatcher(
+        asyncio.AbstractChildWatcher if sys.platform != "win32" else object
+    ):
+        """Watches for child processes to exit using Trio APIs.
 
-class TrioChildWatcher(
-    asyncio.AbstractChildWatcher if sys.platform != "win32" else object
-):
-    """Watches for child processes to exit using Trio APIs.
+        All TrioChildWatchers behave identically, so there's no reason to construct
+        your own. This is more or less an implementation detail, exposed publicly
+        because you can get your hands on it anyway (using
+        ``asyncio.get_event_loop_policy
+        """
 
-    All TrioChildWatchers behave identically, so there's no reason to construct
-    your own. This is more or less an implementation detail, exposed publicly
-    because you can get your hands on it anyway (using
-    ``asyncio.get_event_loop_policy
-    """
+        # AbstractChildWatcher not available under Windows
+        def __init__(self):
+            super().__init__()
+            self._callbacks = {}  # pid => handler
 
-    # AbstractChildWatcher not available under Windows
-    def __init__(self):
-        super().__init__()
-        self._callbacks = {}  # pid => handler
+        def attach_loop(self, loop):
+            self._loop = loop
 
-    def attach_loop(self, loop):
-        self._loop = loop
+        async def _waitpid(self, pid, callback, *args):
+            returncode = await wait_for_child(pid)
+            callback(pid, returncode, *args)
 
-    async def _waitpid(self, pid, callback, *args):
-        returncode = await wait_for_child(pid)
-        callback(pid, returncode, *args)
+        def add_child_handler(self, pid, callback, *args):
+            """Add a callback to run when a child process terminates."""
+            h = self._loop.trio_as_future(self._waitpid, pid, callback, *args)
+            self._callbacks[pid] = h
 
-    def add_child_handler(self, pid, callback, *args):
-        """Add a callback to run when a child process terminates."""
-        h = self._loop.trio_as_future(self._waitpid, pid, callback, *args)
-        self._callbacks[pid] = h
-
-    def remove_child_handler(self, pid):
-        """Remove the callback to run when a child process terminates."""
-        h = self._callbacks.pop(pid, None)
-        if h is None:
-            return False
-        h.cancel()
-        return True
-
-    def close(self):
-        for pid in list(self._callbacks):
+        def remove_child_handler(self, pid):
+            """Remove the callback to run when a child process terminates."""
             h = self._callbacks.pop(pid, None)
             if h is None:
-                continue
+                return False
             h.cancel()
-        self._loop = None
+            return True
 
-    def __enter__(self):
-        return self
+        def close(self):
+            for pid in list(self._callbacks):
+                h = self._callbacks.pop(pid, None)
+                if h is None:
+                    continue
+                h.cancel()
+            self._loop = None
 
-    def __exit__(self, *tb):
-        self.close()
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *tb):
+            self.close()
 
 
 @asynccontextmanager
