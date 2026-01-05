@@ -701,7 +701,7 @@ class BaseTrioEventLoop(asyncio.SelectorEventLoop):
         self._asyncgen_dispatcher = AsyncGeneratorDispatcher.install()
 
     async def _main_loop(self, task_status=trio.TASK_STATUS_IGNORED):
-        """Run the loop by processing its event queue.
+        """Run the loop by processing its event loop by processing its event queue.
 
         This is the core of trio-asyncio's replacement
         of the asyncio main loop.
@@ -711,6 +711,9 @@ class BaseTrioEventLoop(asyncio.SelectorEventLoop):
 
         self._stopped = trio.Event()
         task_status.started()
+
+        # Register this loop as the running loop for asyncio's C code (Python 3.14+)
+        asyncio._set_running_loop(self)
 
         try:
             # The shield here ensures that if the context surrounding
@@ -732,6 +735,8 @@ class BaseTrioEventLoop(asyncio.SelectorEventLoop):
         finally:
             # Signal that the loop is no longer running
             self._stopped.set()
+            # Unregister the running loop
+            asyncio._set_running_loop(None)
 
     async def _main_loop_one(self, no_wait=False):
         obj = None

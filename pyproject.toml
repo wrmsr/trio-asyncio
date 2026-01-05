@@ -6,7 +6,8 @@ filterwarnings = [
     'ignore:"@coroutine" decorator is deprecated since Python 3.8:DeprecationWarning',
     "default:Tried to add marker .* but that test doesn't exist.:RuntimeWarning",
     "ignore:the imp module is deprecated in favour of importlib.*:DeprecationWarning",
-    "ignore:'AbstractChildWatcher' is deprecated.*:DeprecationWarning"
+    "ignore:'AbstractChildWatcher' is deprecated.*:DeprecationWarning",
+    "ignore:Can't run the Python asyncio tests.*:RuntimeWarning"
 ]
 junit_family = "xunit2"
 xfail_strict = true

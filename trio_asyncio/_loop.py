@@ -119,7 +119,14 @@ def _in_trio_context_other_than_sync_loop():
         return False
 
 
-class _TrioPolicy(asyncio.events.BaseDefaultEventLoopPolicy):
+# In Python 3.14+, BaseDefaultEventLoopPolicy was renamed to _BaseDefaultEventLoopPolicy
+if hasattr(asyncio.events, 'BaseDefaultEventLoopPolicy'):
+    _BaseEventLoopPolicyBase = asyncio.events.BaseDefaultEventLoopPolicy
+else:
+    _BaseEventLoopPolicyBase = asyncio.events._BaseDefaultEventLoopPolicy
+
+
+class _TrioPolicy(_BaseEventLoopPolicyBase):
     @staticmethod
     def _loop_factory():
         raise RuntimeError("Event loop creations shouldn't get here")
@@ -322,11 +329,31 @@ asyncio.current_task = _new_current_task
 
 #####
 
+# In Python 3.14+, DefaultEventLoopPolicy is deprecated. Since child watcher
+# support was removed, we don't need platform-specific behavior anymore.
+if sys.version_info >= (3, 14):
+    # On Python 3.14+, only inherit from _TrioPolicy
+    _TrioPolicyBases = (_TrioPolicy,)
+elif sys.platform == "win32":
+    from asyncio import WindowsProactorEventLoopPolicy
+    _TrioPolicyBases = (_TrioPolicy, WindowsProactorEventLoopPolicy)
+else:
+    from asyncio.unix_events import _UnixDefaultEventLoopPolicy
+    _TrioPolicyBases = (_TrioPolicy, _UnixDefaultEventLoopPolicy)
 
-class TrioPolicy(_TrioPolicy, asyncio.DefaultEventLoopPolicy):
+
+class TrioPolicy(*_TrioPolicyBases):
     """This is the loop policy that's active whenever we're in a Trio context."""
 
     def _init_watcher(self):
+        # Child watcher support was removed in Python 3.14
+        if sys.platform == "win32":
+            return
+
+        # Initialize _watcher attribute if it doesn't exist
+        if not hasattr(self, '_watcher'):
+            self._watcher = None
+
         with asyncio.events._lock:
             if self._watcher is None:  # pragma: no branch
                 self._watcher = TrioChildWatcher()
@@ -339,6 +366,10 @@ class TrioPolicy(_TrioPolicy, asyncio.DefaultEventLoopPolicy):
             self._watcher.attach_loop(current_loop.get())
 
     def set_child_watcher(self, watcher):
+        # Child watcher support was removed in Python 3.14
+        if sys.platform == "win32":
+            return
+
         if watcher is not None:
             if not isinstance(watcher, TrioChildWatcher):
                 # raise RuntimeError("You must use a TrioChildWatcher here. "
@@ -349,12 +380,24 @@ class TrioPolicy(_TrioPolicy, asyncio.DefaultEventLoopPolicy):
                 watcher.close()
                 watcher = TrioChildWatcher()
                 watcher.attach_loop(loop)
-        super().set_child_watcher(watcher)
+
+        # Only call parent's set_child_watcher if it exists (Python < 3.14)
+        if hasattr(super(), 'set_child_watcher'):
+            super().set_child_watcher(watcher)
+        else:
+            # On Python 3.14+, manage _watcher ourselves
+            self._watcher = watcher
 
 
-_original_policy = _orig_policy_get()
-_trio_policy = TrioPolicy()
-_orig_policy_set(_trio_policy)
+# Suppress deprecation warnings when getting/setting policy on Python 3.14+
+# (these functions are deprecated but we need them for compatibility)
+with warnings.catch_warnings():
+    if sys.version_info >= (3, 14):
+        warnings.filterwarnings("ignore", message=".*get_event_loop_policy.*", category=DeprecationWarning)
+        warnings.filterwarnings("ignore", message=".*set_event_loop_policy.*", category=DeprecationWarning)
+    _original_policy = _orig_policy_get()
+    _trio_policy = TrioPolicy()
+    _orig_policy_set(_trio_policy)
 
 # Backwards compatibility -- unused
 current_policy = ContextVar("trio_aio_policy", default=_trio_policy)
@@ -362,9 +405,14 @@ current_policy = ContextVar("trio_aio_policy", default=_trio_policy)
 current_loop = ContextVar("trio_aio_loop", default=None)
 
 
-class TrioChildWatcher(
-    asyncio.AbstractChildWatcher if sys.platform != "win32" else object
-):
+# AbstractChildWatcher was removed in Python 3.14 (deprecated since 3.12)
+if sys.platform != "win32" and hasattr(asyncio, 'AbstractChildWatcher'):
+    _ChildWatcherBase = asyncio.AbstractChildWatcher
+else:
+    _ChildWatcherBase = object
+
+
+class TrioChildWatcher(_ChildWatcherBase):
     """Watches for child processes to exit using Trio APIs.
 
     All TrioChildWatchers behave identically, so there's no reason to construct
@@ -373,7 +421,7 @@ class TrioChildWatcher(
     ``asyncio.get_event_loop_policy
     """
 
-    # AbstractChildWatcher not available under Windows
+    # AbstractChildWatcher not available under Windows or Python 3.14+
     def __init__(self):
         super().__init__()
         self._callbacks = {}  # pid => handler
